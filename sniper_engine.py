@@ -290,26 +290,45 @@ def build_sniper_reply(
     conversions: List[Tuple[str, str]],
 ) -> str:
     trap = roast.get("trap_leg") or {}
-    conv_bit = " | ".join(f"{b}: {c}" for b, c in conversions)
+    brand = PREDWIT_MAIN_HANDLE or "Predwit"
+    grade = roast.get("grade", "B")
+    safety = roast.get("safety_score", "6.5")
+    legs = roast.get("legs_count", "?")
+    odds = roast.get("total_odds", "?")
+
+    raw_match = str(trap.get("match") or "Riskiest leg").strip()
+    trap_match = (raw_match[:29] + "…") if len(raw_match) > 30 else raw_match
+
+    raw_pick = str(trap.get("pick") or "Risky").split("|")[-1].strip()
+    trap_pick = (raw_pick[:17] + "…") if len(raw_pick) > 18 else raw_pick
+    trap_prob = trap.get("ai_probability", "40")
+
+    conv_bit = " • ".join(f"{b}: {c}" for b, c in conversions)
     conv_line = f"🔄 {conv_bit}\n" if conv_bit else ""
-    templates = WITH_LINK_TEMPLATES if INCLUDE_URL_IN_REPLY else NO_LINK_TEMPLATES
-    tpl = random.choice(templates)
-    text = tpl.format(
-        brand=PREDWIT_MAIN_HANDLE or "PredwitApp",
-        code=code,
-        platform=platform,
-        grade=roast.get("grade", "B"),
-        safety=roast.get("safety_score", "6.5"),
-        legs=roast.get("legs_count", "?"),
-        odds=roast.get("total_odds", "?"),
-        trap_match=str(trap.get("match") or "one leg")[:34],
-        trap_pick=str(trap.get("pick") or "risky pick")[:24],
-        trap_prob=trap.get("ai_probability", "40"),
-        conv_bit=conv_bit,
-        conv_line=conv_line,
-        url=SLIP_ANALYZER_URL,
+    footer = f"Free audit: {SLIP_ANALYZER_URL}" if INCLUDE_URL_IN_REPLY else f"Free audit & codes → @{brand}"
+
+    reply = (
+        f"🔍 {platform} {code} ({legs} legs • {odds}x)\n"
+        f"📊 Grade {grade} ({safety}/10)\n"
+        f"⚠️ Trap: {trap_match} ({trap_pick} • {trap_prob}%)\n"
+        f"{conv_line}"
+        f"{footer}"
     )
-    return text[:278]
+
+    # If > 280 chars, trim trap_match first so conversions & CTA never get cut off
+    if len(reply) > 280:
+        excess = len(reply) - 280
+        shorter = max(12, len(trap_match) - excess - 1)
+        trap_match = raw_match[:shorter].rstrip() + "…"
+        reply = (
+            f"🔍 {platform} {code} ({legs} legs • {odds}x)\n"
+            f"📊 Grade {grade} ({safety}/10)\n"
+            f"⚠️ Trap: {trap_match} ({trap_pick} • {trap_prob}%)\n"
+            f"{conv_line}"
+            f"{footer}"
+        )
+
+    return reply[:280]
 
 
 def _build_batched_handle_queries(handles: List[str]) -> List[str]:
