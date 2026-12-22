@@ -2,7 +2,7 @@ name: Predwit X Mention Bot
 
 on:
   schedule:
-    - cron: '*/15 * * * *' # Runs every 15 minutes (~720 mins/month, 100% free on GitHub Actions)
+    - cron: '*/5 * * * *' # Runs every 5 minutes (~720-1,000 mins/month, still 100% free on GitHub Actions)
   workflow_dispatch:
 
 jobs:
