@@ -239,6 +239,13 @@ TARGET_BOOKIES = [
     ("Bet9ja", "Bet9ja"),
     ("22Bet", "22Bet"),
     ("Paripesa", "Paripesa"),
+    ("Melbet", "Melbet"),
+    ("BetWinner", "BetWinner"),
+    ("MSport", "MSport"),
+    ("BetKing", "BetKing"),
+    ("Betway", "Betway"),
+    ("Bangbet", "Bangbet"),
+    ("Football.com", "Football.com"),
 ]
 
 
@@ -303,31 +310,29 @@ def build_sniper_reply(
     trap_pick = (raw_pick[:17] + "…") if len(raw_pick) > 18 else raw_pick
     trap_prob = trap.get("ai_probability", "40")
 
-    conv_bit = " • ".join(f"{b}: {c}" for b, c in conversions)
-    conv_line = f"🔄 {conv_bit}\n" if conv_bit else ""
+    conv_parts = [f"{b}: {c}" for b, c in conversions]
     footer = f"Free audit: {SLIP_ANALYZER_URL}" if INCLUDE_URL_IN_REPLY else f"Free audit & codes → @{brand}"
 
-    reply = (
+    header_body = (
         f"🔍 {platform} {code} ({legs} legs • {odds}x)\n"
         f"📊 Grade {grade} ({safety}/10)\n"
         f"⚠️ Trap: {trap_match} ({trap_pick} • {trap_prob}%)\n"
-        f"{conv_line}"
-        f"{footer}"
     )
 
-    # If > 280 chars, trim trap_match first so conversions & CTA never get cut off
-    if len(reply) > 280:
-        excess = len(reply) - 280
-        shorter = max(12, len(trap_match) - excess - 1)
-        trap_match = raw_match[:shorter].rstrip() + "…"
-        reply = (
-            f"🔍 {platform} {code} ({legs} legs • {odds}x)\n"
-            f"📊 Grade {grade} ({safety}/10)\n"
-            f"⚠️ Trap: {trap_match} ({trap_pick} • {trap_prob}%)\n"
-            f"{conv_line}"
-            f"{footer}"
-        )
+    # Fit as many bookie conversions as possible within X's 280-char limit
+    conv_line = ""
+    if conv_parts:
+        chosen = []
+        for part in conv_parts:
+            candidate_bit = " • ".join(chosen + [part])
+            if len(header_body) + len(f"🔄 {candidate_bit}\n") + len(footer) <= 280:
+                chosen.append(part)
+            else:
+                break
+        if chosen:
+            conv_line = f"🔄 {' • '.join(chosen)}\n"
 
+    reply = f"{header_body}{conv_line}{footer}"
     return reply[:280]
 
 
@@ -462,6 +467,7 @@ async def run_x_sniper_cycle(client, conn: sqlite3.Connection) -> None:
 
             resp = client.search_recent_tweets(**kwargs)
             tweets = resp.data or []
+            logger.info(f"Polled @mentions for @{X_BOT_HANDLE}: found {len(tweets)} tweet(s)")
             ref_texts = {}
             if resp.includes and "tweets" in resp.includes:
                 for rt in resp.includes["tweets"]:
@@ -497,6 +503,7 @@ async def run_x_sniper_cycle(client, conn: sqlite3.Connection) -> None:
 
             resp = client.search_recent_tweets(**kwargs)
             tweets = resp.data or []
+            logger.info(f"Polled @mentions for @{X_BOT_HANDLE}: found {len(tweets)} tweet(s)")
             if tweets:
                 newest_id = max((str(tw.id) for tw in tweets), key=lambda x: int(x))
                 save_since_id(conn, q, newest_id)
