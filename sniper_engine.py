@@ -1,20 +1,29 @@
 """
-Predwit Automated Reply-Guy Sniper (X API v2 — Pay-Per-Use Cost-Optimized Edition)
+Predwit X Engine — Always-On Worker
+Replaces the broken GitHub Actions cron with a persistent, real-time service:
 
-Cost & Algorithm Optimizations Built In:
-1. Persistent `since_id` cursors in SQLite: Never re-reads the same tweet twice ($0.00 cost when no new tweet is posted).
-2. Batched `(from:handle1 OR from:handle2 ...)` queries: Monitors up to 15 tipsters in a single X API call.
-3. Link-Free `@PredwitApp` CTA mode (`INCLUDE_URL_IN_REPLY=false` by default):
-   - Cuts X Pay-Per-Use write cost by 92.5% ($0.015/reply vs $0.20/reply with URL).
-   - Avoids X's external-link reply downranking so your audit sits at the top of viral tipster threads.
+1. Instant @Mention Loop (default: every 8s, ZERO jitter)
+   - Responds in seconds when a user tags `@<X_BOT_HANDLE>` (including replies like "audit this"
+     to a parent tweet containing a booking code).
+2. Tipster / Keyword Sniper Loop (default: every 120s, with anti-spam jitter)
+   - Monitors TARGET_X_HANDLES & X_SEARCH_QUERIES using batched queries and persistent `since_id`.
+3. Proactive Insights Loop (default: every 4h, opt-in via ENABLE_INSIGHTS=true)
+   - Posts original insight tweets pulled from Predwit's API (or skips gracefully if unavailable).
+4. Persistent State & Rotating OAuth 2.0 Token Store (SQLite at SNIPER_DB_PATH)
+   - Persists `since_id`, replied post IDs, posted insight keys, and rotated X OAuth 2.0
+     access/refresh tokens so restarts never cause 401s or duplicate replies.
+5. Optional Health Check Server (HEALTH_PORT, e.g. 8080)
+   - Exposes GET /health for Railway / Render / Fly.io / Docker uptime probes.
 """
 import asyncio
 import base64
+import json
 import logging
 import os
 import random
 import re
 import sqlite3
+import sys
 import time
 from pathlib import Path
 from typing import List, Optional, Tuple
@@ -28,22 +37,32 @@ logging.basicConfig(
     format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
     level=logging.INFO,
 )
-logger = logging.getLogger("predwit_reply_sniper")
+logger = logging.getLogger("predwit_x_engine")
 
-# Config
+# --- Core Config ---
 DRY_RUN = os.getenv("DRY_RUN", "true").strip().lower() != "false"
 PREDWIT_API_BASE = os.getenv("PREDWIT_API_BASE", "https://predwit.xyz/api").rstrip("/")
-CONVERTER_API_URL = os.getenv("PREDWIT_CONVERTER_URL", "https://predwit.com/api/convert-bet-code").strip()
-SLIP_ANALYZER_URL = os.getenv("PREDWIT_ANALYZER_URL", "https://predwit.com/slip-analyzer").strip()
+CONVERTER_API_URL = os.getenv(
+    "PREDWIT_CONVERTER_URL", "https://predwit.com/api/convert-bet-code"
+).strip()
+SLIP_ANALYZER_URL = os.getenv(
+    "PREDWIT_ANALYZER_URL", "https://predwit.com/slip-analyzer"
+).strip()
 PREDWIT_MAIN_HANDLE = os.getenv("PREDWIT_MAIN_HANDLE", "PredwitApp").strip().lstrip("@")
 X_BOT_HANDLE = os.getenv("X_BOT_HANDLE", "").strip().lstrip("@")
 INCLUDE_URL_IN_REPLY = os.getenv("INCLUDE_URL_IN_REPLY", "false").strip().lower() == "true"
 
-POLL_INTERVAL_SECONDS = int(os.getenv("POLL_INTERVAL_SECONDS", "300"))
-MAX_REPLIES_PER_HOUR = int(os.getenv("MAX_REPLIES_PER_HOUR", "6"))
-MAX_REPLIES_PER_DAY = int(os.getenv("MAX_REPLIES_PER_DAY", "35"))
-MIN_JITTER_SECONDS = int(os.getenv("MIN_JITTER_SECONDS", "15"))
-MAX_JITTER_SECONDS = int(os.getenv("MAX_JITTER_SECONDS", "40"))
+# --- Timing & Rate Limits ---
+MENTION_POLL_SECONDS = max(3, int(os.getenv("MENTION_POLL_SECONDS", "8")))
+SNIPER_POLL_SECONDS = max(30, int(os.getenv("SNIPER_POLL_SECONDS", os.getenv("POLL_INTERVAL_SECONDS", "120"))))
+INSIGHTS_ENABLED = os.getenv("ENABLE_INSIGHTS", "true").strip().lower() == "true"
+INSIGHTS_INTERVAL_SECONDS = max(900, int(os.getenv("INSIGHTS_INTERVAL_SECONDS", "14400")))  # 4h
+INSIGHTS_API_URL = os.getenv("PREDWIT_INSIGHTS_URL", f"{PREDWIT_API_BASE}/x-insights/").strip()
+
+MAX_REPLIES_PER_HOUR = int(os.getenv("MAX_REPLIES_PER_HOUR", "15"))
+MAX_REPLIES_PER_DAY = int(os.getenv("MAX_REPLIES_PER_DAY", "80"))
+MIN_JITTER_SECONDS = int(os.getenv("MIN_JITTER_SECONDS", "12"))
+MAX_JITTER_SECONDS = int(os.getenv("MAX_JITTER_SECONDS", "30"))
 
 TARGET_X_HANDLES = [
     h.strip().lstrip("@")
@@ -56,7 +75,8 @@ X_SEARCH_QUERIES = [
     if q.strip()
 ]
 
-DB_PATH = Path(__file__).parent / "sniper_state.db"
+DB_PATH = Path(os.getenv("SNIPER_DB_PATH", str(Path(__file__).parent / "sniper_state.db")))
+HEALTH_PORT = int(os.getenv("HEALTH_PORT", os.getenv("PORT", "0")) or "0")
 
 PLATFORM_KEYWORDS = {
     "SportyBet": ["sportybet", "sporty", "sb code"],
@@ -77,43 +97,44 @@ IGNORED_TOKENS = {
     "OVER25", "UNDER25", "BTTS1", "1X2", "HTFT", "VIP24", "FREE1",
     "BOOKING", "BET9JA", "BETWAY", "SPORTY", "SPORTYBET", "STAKE",
     "1XBET", "22BET", "PARIPESA", "CODES", "TICKET", "SLIPS",
-    "HTTPS", "HTTP", "WWW",
+    "HTTPS", "HTTP", "WWW", "AUDIT",
 }
 
-# High-ranking, link-free templates ($0.015/reply + zero X link penalty)
-NO_LINK_TEMPLATES = [
-    (
-        "🔍 AI Audit: {code} ({legs} legs • {odds}x)\n"
-        "📊 Safety: {safety}/10 (Grade {grade})\n"
-        "⚠️ Trap Leg: {trap_match} ({trap_pick} — {trap_prob}%)\n"
-        "{conv_line}"
-        "Audit your slip free → @{brand}"
-    ),
-    (
-        "🚨 {platform} Slip Check: {code}\n"
-        "🎯 Grade {grade} ({safety}/10) across {legs} legs ({odds}x)\n"
-        "⚠️ Riskiest: {trap_match} ({trap_pick} • {trap_prob}% AI)\n"
-        "{conv_line}"
-        "Free code converter & AI audit → @{brand}"
-    ),
+TARGET_BOOKIES = [
+    ("1xBet", "1xBet Global"),
+    ("SportyBet", "SportyBet (Nigeria)"),
+    ("Bet9ja", "Bet9ja"),
+    ("22Bet", "22Bet"),
+    ("Paripesa", "Paripesa"),
+    ("Melbet", "Melbet"),
+    ("BetWinner", "BetWinner"),
+    ("MSport", "MSport"),
+    ("BetKing", "BetKing"),
+    ("Betway", "Betway"),
+    ("Bangbet", "Bangbet"),
+    ("Football.com", "Football.com"),
 ]
 
-WITH_LINK_TEMPLATES = [
-    (
-        "Ran {code} through Predwit AI Slip Audit: Grade {grade} ({safety}/10) across {legs} legs. "
-        "Watch out for {trap_match} ({trap_pick}) — #1 trap ({trap_prob}% prob).{conv_bit} "
-        "Full free audit: {url}"
-    ),
-    (
-        "Quick AI check on {platform} code {code}: {legs} legs ({odds} odds), Safety {safety}/10. "
-        "Riskiest leg: {trap_match} ({trap_pick} at {trap_prob}% AI).{conv_bit} "
-        "Swap trap legs free: {url}"
-    ),
-]
+# Runtime status for /health endpoint
+STATUS = {
+    "started_at": time.time(),
+    "last_mention_poll": None,
+    "last_sniper_poll": None,
+    "last_insight_post": None,
+    "replies_sent_session": 0,
+    "insights_posted_session": 0,
+    "dry_run": DRY_RUN,
+}
 
+
+# ---------------------------------------------------------------------------
+# SQLite Persistent State & OAuth Token Store
+# ---------------------------------------------------------------------------
 
 def init_db() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH)
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS replied_posts (
@@ -122,6 +143,7 @@ def init_db() -> sqlite3.Connection:
             author TEXT,
             code TEXT,
             reply_text TEXT,
+            source TEXT DEFAULT 'sniper',
             dry_run INTEGER DEFAULT 1,
             created_at REAL NOT NULL,
             PRIMARY KEY (platform, post_id)
@@ -137,8 +159,44 @@ def init_db() -> sqlite3.Connection:
         )
         """
     )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS kv_store (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL,
+            updated_at REAL NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS posted_insights (
+            insight_key TEXT PRIMARY KEY,
+            tweet_text TEXT,
+            dry_run INTEGER DEFAULT 1,
+            created_at REAL NOT NULL
+        )
+        """
+    )
     conn.commit()
     return conn
+
+
+def kv_get(conn: sqlite3.Connection, key: str) -> Optional[str]:
+    row = conn.execute("SELECT value FROM kv_store WHERE key = ?", (key,)).fetchone()
+    return row[0] if row else None
+
+
+def kv_set(conn: sqlite3.Connection, key: str, value: str) -> None:
+    conn.execute(
+        """
+        INSERT INTO kv_store (key, value, updated_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+        """,
+        (key, value, time.time()),
+    )
+    conn.commit()
 
 
 def get_since_id(conn: sqlite3.Connection, query_key: str) -> Optional[str]:
@@ -174,7 +232,7 @@ def already_replied(conn: sqlite3.Connection, platform: str, post_id: str) -> bo
     return cur.fetchone() is not None
 
 
-def within_rate_limits(conn: sqlite3.Connection) -> bool:
+def within_rate_limits(conn: sqlite3.Connection, is_mention: bool = False) -> bool:
     now = time.time()
     hour_count = conn.execute(
         "SELECT COUNT(*) FROM replied_posts WHERE created_at >= ?", (now - 3600,)
@@ -182,11 +240,14 @@ def within_rate_limits(conn: sqlite3.Connection) -> bool:
     day_count = conn.execute(
         "SELECT COUNT(*) FROM replied_posts WHERE created_at >= ?", (now - 86400,)
     ).fetchone()[0]
-    if hour_count >= MAX_REPLIES_PER_HOUR:
-        logger.info(f"Hourly reply cap reached ({hour_count}/{MAX_REPLIES_PER_HOUR}). Waiting...")
+    # Give @mentions a small headroom above passive sniper replies
+    hour_cap = MAX_REPLIES_PER_HOUR + (10 if is_mention else 0)
+    day_cap = MAX_REPLIES_PER_DAY + (40 if is_mention else 0)
+    if hour_count >= hour_cap:
+        logger.info(f"Hourly reply cap reached ({hour_count}/{hour_cap}).")
         return False
-    if day_count >= MAX_REPLIES_PER_DAY:
-        logger.info(f"Daily reply cap reached ({day_count}/{MAX_REPLIES_PER_DAY}). Waiting...")
+    if day_count >= day_cap:
+        logger.info(f"Daily reply cap reached ({day_count}/{day_cap}).")
         return False
     return True
 
@@ -199,16 +260,42 @@ def record_reply(
     code: str,
     reply_text: str,
     dry_run: bool,
+    source: str = "sniper",
 ) -> None:
     conn.execute(
         """
-        INSERT OR IGNORE INTO replied_posts (platform, post_id, author, code, reply_text, dry_run, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+        INSERT OR IGNORE INTO replied_posts
+            (platform, post_id, author, code, reply_text, source, dry_run, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         """,
-        (platform, str(post_id), author, code, reply_text, 1 if dry_run else 0, time.time()),
+        (platform, str(post_id), author, code, reply_text, source, 1 if dry_run else 0, time.time()),
     )
     conn.commit()
 
+
+def insight_already_posted(conn: sqlite3.Connection, insight_key: str) -> bool:
+    cur = conn.execute(
+        "SELECT 1 FROM posted_insights WHERE insight_key = ?", (insight_key,)
+    )
+    return cur.fetchone() is not None
+
+
+def record_insight(
+    conn: sqlite3.Connection, insight_key: str, tweet_text: str, dry_run: bool
+) -> None:
+    conn.execute(
+        """
+        INSERT OR IGNORE INTO posted_insights (insight_key, tweet_text, dry_run, created_at)
+        VALUES (?, ?, ?, ?)
+        """,
+        (insight_key, tweet_text, 1 if dry_run else 0, time.time()),
+    )
+    conn.commit()
+
+
+# ---------------------------------------------------------------------------
+# Booking Code Detection, Audit & Reply Formatting
+# ---------------------------------------------------------------------------
 
 def detect_booking_code(text: str) -> Optional[Tuple[str, str]]:
     if not text:
@@ -226,67 +313,50 @@ def detect_booking_code(text: str) -> Optional[Tuple[str, str]]:
         if cand not in IGNORED_TOKENS and any(c.isdigit() for c in cand):
             return detected_platform, cand
 
-    if any(w in low for w in ("odds", "slip", "ticket", "booking", "acca", "rollover")):
+    if any(w in low for w in ("odds", "slip", "ticket", "booking", "acca", "rollover", "audit")):
         for match in STANDALONE_CODE_RE.findall(text.upper()):
             if match not in IGNORED_TOKENS:
                 return detected_platform, match
     return None
 
 
-TARGET_BOOKIES = [
-    ("1xBet", "1xBet Global"),
-    ("SportyBet", "SportyBet (Nigeria)"),
-    ("Bet9ja", "Bet9ja"),
-    ("22Bet", "22Bet"),
-    ("Paripesa", "Paripesa"),
-    ("Melbet", "Melbet"),
-    ("BetWinner", "BetWinner"),
-    ("MSport", "MSport"),
-    ("BetKing", "BetKing"),
-    ("Betway", "Betway"),
-    ("Bangbet", "Bangbet"),
-    ("Football.com", "Football.com"),
-]
-
-
-async def audit_and_convert(code: str, platform: str) -> Tuple[Optional[dict], List[Tuple[str, str]]]:
+async def audit_and_convert(
+    http: httpx.AsyncClient, code: str, platform: str
+) -> Tuple[Optional[dict], List[Tuple[str, str]]]:
     roast = None
     conversions: List[Tuple[str, str]] = []
 
-    async with httpx.AsyncClient(timeout=22.0) as client:
+    try:
+        r1 = await http.post(
+            f"{PREDWIT_API_BASE}/slip-roast/",
+            json={"code": code, "platform": platform},
+        )
+        if r1.status_code == 200 and r1.json().get("success"):
+            roast = r1.json()
+    except Exception as exc:
+        logger.warning(f"Slip roast error for {platform}/{code}: {exc}")
+
+    if not roast:
+        return None, conversions
+
+    targets = [(short, full) for short, full in TARGET_BOOKIES if short.lower() != platform.lower()]
+
+    async def _conv(short_name: str, full_name: str):
         try:
-            r1 = await client.post(
-                f"{PREDWIT_API_BASE}/slip-roast/",
-                json={"code": code, "platform": platform},
+            r2 = await http.post(
+                CONVERTER_API_URL,
+                json={"code": code, "origin_bookie": platform, "target_bookie": full_name},
             )
-            if r1.status_code == 200 and r1.json().get("success"):
-                roast = r1.json()
-        except Exception as exc:
-            logger.warning(f"Slip roast error for {platform}/{code}: {exc}")
+            if r2.status_code == 200:
+                d2 = r2.json()
+                if d2.get("success") and d2.get("target_code"):
+                    return (short_name, str(d2["target_code"]))
+        except Exception:
+            pass
+        return None
 
-        if not roast:
-            return None, conversions
-
-        # Convert to all other supported bookies in parallel
-        targets = [(short, full) for short, full in TARGET_BOOKIES if short.lower() != platform.lower()]
-
-        async def _conv(short_name: str, full_name: str):
-            try:
-                r2 = await client.post(
-                    CONVERTER_API_URL,
-                    json={"code": code, "origin_bookie": platform, "target_bookie": full_name},
-                )
-                if r2.status_code == 200:
-                    d2 = r2.json()
-                    if d2.get("success") and d2.get("target_code"):
-                        return (short_name, str(d2["target_code"]))
-            except Exception:
-                pass
-            return None
-
-        results = await asyncio.gather(*[_conv(s, f) for s, f in targets])
-        conversions = [r for r in results if r]
-
+    results = await asyncio.gather(*[_conv(s, f) for s, f in targets])
+    conversions = [r for r in results if r]
     return roast, conversions
 
 
@@ -311,7 +381,11 @@ def build_sniper_reply(
     trap_prob = trap.get("ai_probability", "40")
 
     conv_parts = [f"{b}: {c}" for b, c in conversions]
-    footer = f"Free audit: {SLIP_ANALYZER_URL}" if INCLUDE_URL_IN_REPLY else f"Free audit & codes → @{brand}"
+    footer = (
+        f"Free audit: {SLIP_ANALYZER_URL}"
+        if INCLUDE_URL_IN_REPLY
+        else f"Free audit & codes → @{brand}"
+    )
 
     header_body = (
         f"🔍 {platform} {code} ({legs} legs • {odds}x)\n"
@@ -319,7 +393,6 @@ def build_sniper_reply(
         f"⚠️ Trap: {trap_match} ({trap_pick} • {trap_prob}%)\n"
     )
 
-    # Fit as many bookie conversions as possible within X's 280-char limit
     conv_line = ""
     if conv_parts:
         chosen = []
@@ -337,7 +410,6 @@ def build_sniper_reply(
 
 
 def _build_batched_handle_queries(handles: List[str]) -> List[str]:
-    """Batches handles into combined `(from:a OR from:b)` queries within X's 512-char query limit."""
     queries: List[str] = []
     chunk: List[str] = []
     suffix = " -is:retweet -is:reply"
@@ -354,141 +426,214 @@ def _build_batched_handle_queries(handles: List[str]) -> List[str]:
     return queries
 
 
+# ---------------------------------------------------------------------------
+# X API Client & Persistent OAuth 2.0 Token Refresh
+# ---------------------------------------------------------------------------
+
 def _init_x_client():
     bearer = os.getenv("X_BEARER_TOKEN", "").strip()
     if not bearer:
-        logger.warning("X_BEARER_TOKEN not set; X sniper disabled.")
+        logger.warning("X_BEARER_TOKEN not set; X polling disabled.")
         return None
     try:
         import tweepy
-        return tweepy.Client(
-            bearer_token=bearer,
-            wait_on_rate_limit=True,
-        )
+        return tweepy.Client(bearer_token=bearer, wait_on_rate_limit=True)
     except ImportError:
-        logger.error("tweepy not installed. Run: pip install -r reply_sniper/requirements.txt")
+        logger.error("tweepy not installed. Run: pip install -r requirements.txt")
         return None
 
 
-def _refresh_oauth2_token() -> Optional[str]:
-    """Refreshes OAuth 2.0 User Access Token if X_REFRESH_TOKEN + Client ID/Secret are set."""
-    refresh_token = os.getenv("X_REFRESH_TOKEN", "").strip()
+def _get_access_token(conn: sqlite3.Connection) -> str:
+    return (kv_get(conn, "x_access_token") or os.getenv("X_ACCESS_TOKEN", "")).strip()
+
+
+def _get_refresh_token(conn: sqlite3.Connection) -> str:
+    return (kv_get(conn, "x_refresh_token") or os.getenv("X_REFRESH_TOKEN", "")).strip()
+
+
+async def _refresh_oauth2_token(
+    http: httpx.AsyncClient, conn: sqlite3.Connection
+) -> Optional[str]:
+    """Refreshes OAuth 2.0 User Access Token and persists BOTH rotated tokens to SQLite."""
+    refresh_token = _get_refresh_token(conn)
     client_id = os.getenv("X_CLIENT_ID", "").strip()
     client_secret = os.getenv("X_CLIENT_SECRET", "").strip()
     if not (refresh_token and client_id and client_secret):
         return None
     try:
         basic = base64.b64encode(f"{client_id}:{client_secret}".encode()).decode()
-        resp = httpx.post(
+        resp = await http.post(
             "https://api.x.com/2/oauth2/token",
-            headers={"Authorization": f"Basic {basic}", "Content-Type": "application/x-www-form-urlencoded"},
+            headers={
+                "Authorization": f"Basic {basic}",
+                "Content-Type": "application/x-www-form-urlencoded",
+            },
             data={"grant_type": "refresh_token", "refresh_token": refresh_token},
-            timeout=15.0,
         )
         if resp.status_code == 200:
             data = resp.json()
             new_access = data.get("access_token")
+            new_refresh = data.get("refresh_token")
             if new_access:
+                kv_set(conn, "x_access_token", new_access)
                 os.environ["X_ACCESS_TOKEN"] = new_access
-                if data.get("refresh_token"):
-                    os.environ["X_REFRESH_TOKEN"] = data["refresh_token"]
-                logger.info("Refreshed X OAuth 2.0 Access Token.")
+            if new_refresh:
+                kv_set(conn, "x_refresh_token", new_refresh)
+                os.environ["X_REFRESH_TOKEN"] = new_refresh
+            if new_access:
+                logger.info("Refreshed and persisted X OAuth 2.0 tokens to SQLite.")
                 return new_access
+        logger.error(f"OAuth 2.0 token refresh failed ({resp.status_code}): {resp.text[:250]}")
     except Exception as exc:
-        logger.warning(f"OAuth 2.0 token refresh failed: {exc}")
+        logger.warning(f"OAuth 2.0 token refresh error: {exc}")
     return None
 
 
-async def _post_x_reply_oauth2(reply_text: str, tweet_id: str) -> bool:
-    """Posts a reply using X API v2 OAuth 2.0 User Access Token (for apps created >= Dec 1, 2026)."""
-    access_token = os.getenv("X_ACCESS_TOKEN", "").strip()
+async def _post_x_tweet(
+    http: httpx.AsyncClient,
+    conn: sqlite3.Connection,
+    text: str,
+    reply_to_tweet_id: Optional[str] = None,
+) -> bool:
+    """Posts a tweet or reply using persisted OAuth 2.0 User Access Token."""
+    access_token = _get_access_token(conn)
     if not access_token:
-        logger.error("X_ACCESS_TOKEN not set in .env; cannot post live reply.")
+        logger.error("X_ACCESS_TOKEN not set; cannot post live tweet.")
         return False
 
-    payload = {"text": reply_text, "reply": {"in_reply_to_tweet_id": str(tweet_id)}}
-    async with httpx.AsyncClient(timeout=15.0) as http:
-        resp = await http.post(
-            "https://api.x.com/2/tweets",
-            headers={"Authorization": f"Bearer {access_token}", "Content-Type": "application/json"},
-            json=payload,
-        )
-        if resp.status_code == 401:
-            new_token = _refresh_oauth2_token()
-            if new_token:
-                resp = await http.post(
-                    "https://api.x.com/2/tweets",
-                    headers={"Authorization": f"Bearer {new_token}", "Content-Type": "application/json"},
-                    json=payload,
-                )
-        if resp.status_code in (200, 201):
-            return True
-        if resp.status_code == 403:
-            logger.warning(
-                f"X blocked reply to {tweet_id} (author/API reply restriction). Skipping."
+    payload: dict = {"text": text[:280]}
+    if reply_to_tweet_id:
+        payload["reply"] = {"in_reply_to_tweet_id": str(reply_to_tweet_id)}
+
+    resp = await http.post(
+        "https://api.x.com/2/tweets",
+        headers={"Authorization": f"Bearer {access_token}", "Content-Type": "application/json"},
+        json=payload,
+    )
+    if resp.status_code == 401:
+        new_token = await _refresh_oauth2_token(http, conn)
+        if new_token:
+            resp = await http.post(
+                "https://api.x.com/2/tweets",
+                headers={"Authorization": f"Bearer {new_token}", "Content-Type": "application/json"},
+                json=payload,
             )
-            return False
-        logger.error(f"X OAuth 2.0 reply failed ({resp.status_code}): {resp.text[:300]}")
+
+    if resp.status_code in (200, 201):
+        return True
+    if resp.status_code == 403 and reply_to_tweet_id:
+        logger.warning(f"X blocked reply to {reply_to_tweet_id} (reply restriction). Skipping.")
         return False
-    try:
-        import tweepy
-        return tweepy.Client(
-            bearer_token=bearer,
-            consumer_key=api_key or None,
-            consumer_secret=api_secret or None,
-            access_token=access_token or None,
-            access_secret=access_secret or None,
-            wait_on_rate_limit=True,
-        )
-    except ImportError:
-        logger.error("tweepy not installed. Run: pip install -r reply_sniper/requirements.txt")
-        return None
+    logger.error(f"X post failed ({resp.status_code}): {resp.text[:300]}")
+    return False
 
 
-async def run_x_sniper_cycle(client, conn: sqlite3.Connection) -> None:
-    if not client or not within_rate_limits(conn):
+# ---------------------------------------------------------------------------
+# Processing Helpers
+# ---------------------------------------------------------------------------
+
+async def _handle_candidate(
+    http: httpx.AsyncClient,
+    conn: sqlite3.Connection,
+    tweet_id: str,
+    author: str,
+    text: str,
+    source: str,
+    instant: bool,
+) -> None:
+    if not within_rate_limits(conn, is_mention=instant):
+        return
+    if already_replied(conn, "x", tweet_id):
         return
 
-    candidates: List[Tuple[str, str, str]] = []  # (tweet_id, author, text)
+    detected = detect_booking_code(text)
+    if not detected:
+        return
 
-    # 1. Automated @mention listener (X allows 100% of replies when @mentioned!)
-    if X_BOT_HANDLE:
-        mention_q = f"@{X_BOT_HANDLE} -from:{X_BOT_HANDLE} -is:retweet"
-        try:
-            since_id = get_since_id(conn, mention_q)
-            kwargs = {
-                "query": mention_q,
-                "max_results": 10,
-                "tweet_fields": ["created_at", "author_id", "referenced_tweets"],
-                "expansions": ["referenced_tweets.id"],
-            }
-            if since_id:
-                kwargs["since_id"] = since_id
+    platform, code = detected
+    logger.info(f"[{source}] Detected {platform} code {code} in tweet {tweet_id}")
+    roast, conv = await audit_and_convert(http, code, platform)
+    if not roast:
+        return
 
-            resp = client.search_recent_tweets(**kwargs)
-            tweets = resp.data or []
-            logger.info(f"Polled @mentions for @{X_BOT_HANDLE}: found {len(tweets)} tweet(s)")
+    reply_text = build_sniper_reply(code, platform, roast, conv)
+
+    if DRY_RUN:
+        logger.info(f"[DRY RUN][{source}] Would reply to {tweet_id}:\n  {reply_text}")
+        record_reply(conn, "x", tweet_id, author, code, reply_text, dry_run=True, source=source)
+        return
+
+    if not instant:
+        await asyncio.sleep(random.randint(MIN_JITTER_SECONDS, MAX_JITTER_SECONDS))
+
+    ok = await _post_x_tweet(http, conn, reply_text, reply_to_tweet_id=tweet_id)
+    if ok:
+        STATUS["replies_sent_session"] += 1
+        logger.info(f"[LIVE][{source}] Replied to {tweet_id} with audit for {code}")
+        record_reply(conn, "x", tweet_id, author, code, reply_text, dry_run=False, source=source)
+
+
+# ---------------------------------------------------------------------------
+# 1. Instant @Mention Cycle (zero jitter, replies in seconds)
+# ---------------------------------------------------------------------------
+
+async def run_mention_cycle(
+    x_client, http: httpx.AsyncClient, conn: sqlite3.Connection
+) -> None:
+    STATUS["last_mention_poll"] = time.time()
+    if not X_BOT_HANDLE:
+        return
+
+    mention_q = f"@{X_BOT_HANDLE} -from:{X_BOT_HANDLE} -is:retweet"
+    try:
+        since_id = get_since_id(conn, mention_q)
+        kwargs = {
+            "query": mention_q,
+            "max_results": 10,
+            "tweet_fields": ["created_at", "author_id", "referenced_tweets"],
+            "expansions": ["referenced_tweets.id"],
+        }
+        if since_id:
+            kwargs["since_id"] = since_id
+
+        resp = await asyncio.to_thread(x_client.search_recent_tweets, **kwargs)
+        tweets = resp.data or []
+        if tweets:
+            logger.info(f"[@mention] Found {len(tweets)} new mention(s) for @{X_BOT_HANDLE}")
             ref_texts = {}
             if resp.includes and "tweets" in resp.includes:
                 for rt in resp.includes["tweets"]:
                     ref_texts[str(rt.id)] = rt.text
 
-            if tweets:
-                newest_id = max((str(tw.id) for tw in tweets), key=lambda x: int(x))
-                save_since_id(conn, mention_q, newest_id)
-                for tw in tweets:
-                    combined_text = tw.text
-                    if tw.referenced_tweets:
-                        for ref in tw.referenced_tweets:
-                            parent_txt = ref_texts.get(str(ref.id), "")
-                            if parent_txt:
-                                combined_text = f"{combined_text}\n{parent_txt}"
-                    candidates.append((str(tw.id), str(tw.author_id), combined_text))
-        except Exception as exc:
-            logger.warning(f"X @mention poll failed: {exc}")
+            newest_id = max((str(tw.id) for tw in tweets), key=lambda x: int(x))
+            save_since_id(conn, mention_q, newest_id)
 
-    # 2. Tipster handles / keyword queries
+            for tw in tweets:
+                combined_text = tw.text
+                if tw.referenced_tweets:
+                    for ref in tw.referenced_tweets:
+                        parent_txt = ref_texts.get(str(ref.id), "")
+                        if parent_txt:
+                            combined_text = f"{combined_text}\n{parent_txt}"
+                await _handle_candidate(
+                    http, conn, str(tw.id), str(tw.author_id), combined_text,
+                    source="mention", instant=True,
+                )
+    except Exception as exc:
+        logger.warning(f"[@mention] Poll failed: {exc}")
+
+
+# ---------------------------------------------------------------------------
+# 2. Tipster / Keyword Sniper Cycle
+# ---------------------------------------------------------------------------
+
+async def run_sniper_cycle(
+    x_client, http: httpx.AsyncClient, conn: sqlite3.Connection
+) -> None:
+    STATUS["last_sniper_poll"] = time.time()
     all_queries = _build_batched_handle_queries(TARGET_X_HANDLES) + X_SEARCH_QUERIES
+    if not all_queries:
+        return
 
     for q in all_queries:
         try:
@@ -501,45 +646,99 @@ async def run_x_sniper_cycle(client, conn: sqlite3.Connection) -> None:
             if since_id:
                 kwargs["since_id"] = since_id
 
-            resp = client.search_recent_tweets(**kwargs)
+            resp = await asyncio.to_thread(x_client.search_recent_tweets, **kwargs)
             tweets = resp.data or []
-            logger.info(f"Polled @mentions for @{X_BOT_HANDLE}: found {len(tweets)} tweet(s)")
             if tweets:
+                logger.info(f"[sniper] Found {len(tweets)} new tweet(s) for query [{q[:50]}...]")
                 newest_id = max((str(tw.id) for tw in tweets), key=lambda x: int(x))
                 save_since_id(conn, q, newest_id)
                 for tw in tweets:
-                    candidates.append((str(tw.id), str(tw.author_id), tw.text))
+                    await _handle_candidate(
+                        http, conn, str(tw.id), str(tw.author_id), tw.text,
+                        source="sniper", instant=False,
+                    )
         except Exception as exc:
-            logger.warning(f"X poll failed for query [{q[:60]}...]: {exc}")
+            logger.warning(f"[sniper] Poll failed for query [{q[:50]}...]: {exc}")
 
-    for tweet_id, author, text in candidates:
-        if not within_rate_limits(conn):
-            break
-        if already_replied(conn, "x", tweet_id):
-            continue
 
-        detected = detect_booking_code(text)
-        if not detected:
-            continue
+# ---------------------------------------------------------------------------
+# 3. Proactive Insights Cycle
+# ---------------------------------------------------------------------------
 
-        platform, code = detected
-        logger.info(f"[X] Found {platform} code {code} in tweet {tweet_id}")
-        roast, conv = await audit_and_convert(code, platform)
-        if not roast:
-            continue
+async def run_insights_cycle(http: httpx.AsyncClient, conn: sqlite3.Connection) -> None:
+    if not INSIGHTS_ENABLED or not INSIGHTS_API_URL:
+        return
+    try:
+        resp = await http.get(INSIGHTS_API_URL)
+        if resp.status_code != 200:
+            logger.info(f"[insights] Endpoint returned {resp.status_code}; skipping this cycle.")
+            return
+        data = resp.json()
+        # Accept {"key": "...", "text": "..."} or {"insights": [{"key": ..., "text": ...}]}
+        items = data.get("insights") if isinstance(data, dict) else None
+        if not items and isinstance(data, dict) and data.get("text"):
+            items = [data]
+        if not items:
+            return
 
-        reply_text = build_sniper_reply(code, platform, roast, conv)
-
-        jitter = random.randint(MIN_JITTER_SECONDS, MAX_JITTER_SECONDS)
-        if DRY_RUN:
-            logger.info(f"[DRY RUN] Would reply to X tweet {tweet_id}:\n  {reply_text}")
-            record_reply(conn, "x", tweet_id, author, code, reply_text, dry_run=True)
-        else:
-            await asyncio.sleep(jitter)
-            ok = await _post_x_reply_oauth2(reply_text, tweet_id)
+        for item in items:
+            text = str(item.get("text", "")).strip()
+            key = str(item.get("key") or f"insight:{hash(text)}")
+            if not text or insight_already_posted(conn, key):
+                continue
+            if DRY_RUN:
+                logger.info(f"[DRY RUN][insights] Would post:\n  {text}")
+                record_insight(conn, key, text, dry_run=True)
+                STATUS["last_insight_post"] = time.time()
+                break
+            ok = await _post_x_tweet(http, conn, text)
             if ok:
-                logger.info(f"[LIVE] Replied to X tweet {tweet_id} with audit for {code}")
-                record_reply(conn, "x", tweet_id, author, code, reply_text, dry_run=False)
+                STATUS["insights_posted_session"] += 1
+                STATUS["last_insight_post"] = time.time()
+                record_insight(conn, key, text, dry_run=False)
+                logger.info(f"[LIVE][insights] Posted insight {key}")
+                break
+    except Exception as exc:
+        logger.warning(f"[insights] Cycle failed: {exc}")
+
+
+# ---------------------------------------------------------------------------
+# Optional HTTP Health Endpoint (for PaaS / Docker liveness checks)
+# ---------------------------------------------------------------------------
+
+async def _start_health_server() -> None:
+    if HEALTH_PORT <= 0:
+        return
+
+    async def _handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+        await reader.read(1024)
+        body = json.dumps({"ok": True, **STATUS}).encode()
+        header = (
+            b"HTTP/1.1 200 OK\r\n"
+            b"Content-Type: application/json\r\n"
+            + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode()
+        )
+        writer.write(header + body)
+        await writer.drain()
+        writer.close()
+
+    server = await asyncio.start_server(_handle, "0.0.0.0", HEALTH_PORT)
+    logger.info(f"Health server listening on 0.0.0.0:{HEALTH_PORT}/health")
+    async with server:
+        await server.serve_forever()
+
+
+# ---------------------------------------------------------------------------
+# Main Loops
+# ---------------------------------------------------------------------------
+
+async def _loop_forever(name: str, interval: int, fn) -> None:
+    while True:
+        try:
+            await fn()
+        except Exception as exc:
+            logger.error(f"[{name}] Loop error: {exc}", exc_info=True)
+        await asyncio.sleep(interval)
 
 
 async def main() -> None:
@@ -547,27 +746,37 @@ async def main() -> None:
     x_client = _init_x_client()
     mode = "DRY-RUN (safe preview)" if DRY_RUN else "LIVE AUTO-REPLY"
     logger.info(
-        f"Predwit Automated Reply Sniper started in {mode} mode "
-        f"(URL in reply: {INCLUDE_URL_IN_REPLY}, Brand: @{PREDWIT_MAIN_HANDLE})."
+        f"Predwit X Engine started in {mode} | DB={DB_PATH} | "
+        f"Handle=@{X_BOT_HANDLE or 'unset'} | Mention={MENTION_POLL_SECONDS}s | "
+        f"Sniper={SNIPER_POLL_SECONDS}s | Insights={INSIGHTS_ENABLED}"
     )
 
     if not x_client:
-        logger.info(
-            "Configure X_BEARER_TOKEN & X_ACCESS_TOKEN keys in reply_sniper/.env to start X sniping."
-        )
+        logger.error("Configure X_BEARER_TOKEN (and X_ACCESS_TOKEN for live posting) to run.")
         return
 
-    run_once = os.getenv("RUN_ONCE", "false").strip().lower() == "true" or "--once" in os.sys.argv
-    while True:
-        try:
-            await run_x_sniper_cycle(x_client, conn)
-        except Exception as exc:
-            logger.error(f"Sniper cycle error: {exc}", exc_info=True)
+    run_once = os.getenv("RUN_ONCE", "false").strip().lower() == "true" or "--once" in sys.argv
+
+    async with httpx.AsyncClient(timeout=20.0) as http:
         if run_once:
+            await run_mention_cycle(x_client, http, conn)
+            await run_sniper_cycle(x_client, http, conn)
+            await run_insights_cycle(http, conn)
             logger.info("Single-cycle (--once) complete. Exiting.")
-            break
-        logger.info(f"Cycle complete. Sleeping {POLL_INTERVAL_SECONDS}s until next poll...")
-        await asyncio.sleep(POLL_INTERVAL_SECONDS)
+            return
+
+        tasks = [
+            _loop_forever("mention", MENTION_POLL_SECONDS, lambda: run_mention_cycle(x_client, http, conn)),
+            _loop_forever("sniper", SNIPER_POLL_SECONDS, lambda: run_sniper_cycle(x_client, http, conn)),
+        ]
+        if INSIGHTS_ENABLED:
+            tasks.append(
+                _loop_forever("insights", INSIGHTS_INTERVAL_SECONDS, lambda: run_insights_cycle(http, conn))
+            )
+        if HEALTH_PORT > 0:
+            tasks.append(_start_health_server())
+
+        await asyncio.gather(*tasks)
 
 
 if __name__ == "__main__":
