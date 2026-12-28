@@ -883,7 +883,7 @@ async def main() -> None:
 
     run_once = os.getenv("RUN_ONCE", "false").strip().lower() == "true" or "--once" in sys.argv
 
-    async with httpx.AsyncClient(timeout=20.0) as http:
+    async with httpx.AsyncClient(timeout=60.0) as http:
         if run_once:
             await run_mention_cycle(x_client, http, conn)
             await run_sniper_cycle(x_client, http, conn)
