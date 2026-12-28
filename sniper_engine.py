@@ -528,10 +528,46 @@ async def _post_x_tweet(
     text: str,
     reply_to_tweet_id: Optional[str] = None,
 ) -> bool:
-    """Posts a tweet or reply using persisted OAuth 2.0 User Access Token."""
+    """
+    Posts a tweet or reply.
+    1. If OAuth 1.0a keys are set (X_API_KEY, X_API_SECRET, X_ACCESS_TOKEN_V1, X_ACCESS_TOKEN_SECRET),
+       uses them directly via tweepy — these NEVER expire and never need refresh tokens!
+    2. Otherwise falls back to OAuth 2.0 User Access Token.
+    """
+    api_key = os.getenv("X_API_KEY", "").strip()
+    api_secret = os.getenv("X_API_SECRET", "").strip()
+    access_v1 = os.getenv("X_ACCESS_TOKEN_V1", "").strip()
+    access_secret_v1 = os.getenv("X_ACCESS_TOKEN_SECRET", "").strip()
+
+    if api_key and api_secret and access_v1 and access_secret_v1:
+        try:
+            import tweepy
+
+            def _send_v1():
+                c = tweepy.Client(
+                    consumer_key=api_key,
+                    consumer_secret=api_secret,
+                    access_token=access_v1,
+                    access_token_secret=access_secret_v1,
+                )
+                kwargs = {"text": text[:280]}
+                if reply_to_tweet_id:
+                    kwargs["in_reply_to_tweet_id"] = str(reply_to_tweet_id)
+                return c.create_tweet(**kwargs)
+
+            await asyncio.to_thread(_send_v1)
+            return True
+        except Exception as exc:
+            msg = str(exc)
+            if "403" in msg and reply_to_tweet_id:
+                logger.warning(f"X blocked reply to {reply_to_tweet_id} (reply restriction). Skipping.")
+                return False
+            logger.error(f"X OAuth 1.0a post failed: {exc}")
+            return False
+
     access_token = _get_access_token(conn)
     if not access_token:
-        logger.error("X_ACCESS_TOKEN not set; cannot post live tweet.")
+        logger.error("No X posting credentials set (OAuth 1.0a or X_ACCESS_TOKEN).")
         return False
 
     payload: dict = {"text": text[:280]}
